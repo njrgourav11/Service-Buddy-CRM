@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useState, useEffect } from "react"
 import { toast } from "sonner"
 import { isFirebaseEnabled, auth, db } from "@/lib/firebase"
+import { getIdb, setIdb } from "@/lib/idb"
 
 // Standard Firestore SDK imports
 import { 
@@ -13,8 +14,13 @@ import {
   updateDoc as firestoreUpdateDoc, 
   deleteDoc, 
   onSnapshot,
+  query,
+  orderBy,
+  limit,
+  getDocs,
   writeBatch
 } from "firebase/firestore"
+import type { DocumentData, QuerySnapshot } from "firebase/firestore"
 
 // Helper to remove undefined properties from objects so Firestore doesn't throw errors
 function cleanUndefined<T extends object>(obj: T): T {
@@ -339,6 +345,10 @@ export interface CRMContextProps {
     totalCompanyAmount: number
     totalConsumerAmount: number
   }
+
+  // Cloud Sync Utilities
+  isSyncing: boolean
+  syncAllHistory?: () => Promise<void>
 }
 
 export const compareIdsNumerically = (aId: string, bId: string) => {
@@ -387,6 +397,117 @@ export const sortBookingsByCompletedDate = (a: Booking, b: Booking) => {
   return compareIdsNumerically(b.id, a.id);
 }
 
+// Safe LocalStorage helpers for instant client hydration without network dependency
+const loadStorageState = <T,>(key: string, initial: T[]): T[] => {
+  if (typeof window !== "undefined") {
+    try {
+      const stored = localStorage.getItem(`servicebuddy_${key}`)
+      return stored ? JSON.parse(stored) : initial
+    } catch {
+      return initial
+    }
+  }
+  return initial
+}
+
+const safeSaveStorage = (key: string, data: any) => {
+  if (typeof window === "undefined") return
+  try {
+    localStorage.setItem(`servicebuddy_${key}`, JSON.stringify(data))
+  } catch (e) {
+    console.warn(`[LocalStorage] Quota warning saving servicebuddy_${key}:`, e)
+  }
+}
+
+// Efficiently merges incremental Firestore changes into the existing in-memory cache
+function applyDocChanges<T extends { id: string }>(
+  prev: T[],
+  snap: QuerySnapshot<DocumentData>,
+  transform?: (data: any) => T
+): T[] {
+  const map = new Map<string, T>()
+  for (const item of prev) {
+    if (item && item.id) map.set(item.id, item)
+  }
+
+  snap.docChanges().forEach(change => {
+    const id = change.doc.id
+    if (change.type === "removed") {
+      map.delete(id)
+    } else {
+      const raw = change.doc.data()
+      const item = transform ? transform(raw) : (raw as T)
+      if (item && item.id) {
+        map.set(item.id, item)
+      } else {
+        map.set(id, { ...item, id } as T)
+      }
+    }
+  })
+
+  return Array.from(map.values())
+}
+
+// ==========================================
+// 4. Financial Calculations Engine
+// ==========================================
+
+export const calculateBookingFinance = (spareCost: number, sparePrice: number, serviceCharge: number, discountAmount: number = 0) => {
+  const totalCommission = Math.max(0, sparePrice - spareCost)
+  const technicianCommission = Math.round(totalCommission * 0.7 * 100) / 100
+  const companyCommission = Math.round(totalCommission * 0.3 * 100) / 100
+  const technicianServiceCommission = Math.round(serviceCharge * 0.7 * 100) / 100
+  const companyServiceCommission = Math.round(serviceCharge * 0.3 * 100) / 100
+  const totalTechnicianAmount = Math.round((technicianCommission + technicianServiceCommission - discountAmount * 0.7) * 100) / 100
+  const totalCompanyAmount = Math.round((companyCommission + companyServiceCommission - discountAmount * 0.3) * 100) / 100
+  const totalConsumerAmount = Math.round((spareCost + technicianCommission + companyCommission + technicianServiceCommission + companyServiceCommission - discountAmount) * 100) / 100
+
+  return {
+    totalCommission,
+    technicianCommission,
+    companyCommission,
+    technicianServiceCommission,
+    companyServiceCommission,
+    totalTechnicianAmount,
+    totalCompanyAmount,
+    totalConsumerAmount
+  }
+}
+
+export const computeBookingFinance = (booking: Booking, forceRecalculate = false): Booking => {
+  const discount = booking.discountAmount || 0
+  const calculations = calculateBookingFinance(booking.spareCost || 0, booking.sparePrice || 0, booking.serviceCharge || 0, discount)
+  
+  const totalComm = booking.totalCommission !== undefined && booking.totalCommission !== null ? booking.totalCommission : calculations.totalCommission
+  const techComm = booking.technicianCommission !== undefined && booking.technicianCommission !== null ? booking.technicianCommission : calculations.technicianCommission
+  const compComm = booking.companyCommission !== undefined && booking.companyCommission !== null ? booking.companyCommission : calculations.companyCommission
+  const techServComm = booking.technicianServiceCommission !== undefined && booking.technicianServiceCommission !== null ? booking.technicianServiceCommission : calculations.technicianServiceCommission
+  const compServComm = booking.companyServiceCommission !== undefined && booking.companyServiceCommission !== null ? booking.companyServiceCommission : calculations.companyServiceCommission
+
+  const totalTech = !forceRecalculate && booking.totalTechnicianAmount !== undefined && booking.totalTechnicianAmount !== null
+    ? booking.totalTechnicianAmount
+    : Math.round((techComm + techServComm - discount * 0.7) * 100) / 100
+
+  const totalComp = !forceRecalculate && booking.totalCompanyAmount !== undefined && booking.totalCompanyAmount !== null
+    ? booking.totalCompanyAmount
+    : Math.round((compComm + compServComm - discount * 0.3) * 100) / 100
+
+  const totalConsumer = !forceRecalculate && booking.totalConsumerAmount !== undefined && booking.totalConsumerAmount !== null
+    ? booking.totalConsumerAmount
+    : Math.round(((booking.spareCost || 0) + techComm + compComm + techServComm + compServComm - discount) * 100) / 100
+
+  return {
+    ...booking,
+    totalCommission: totalComm,
+    technicianCommission: techComm,
+    companyCommission: compComm,
+    technicianServiceCommission: techServComm,
+    companyServiceCommission: compServComm,
+    totalTechnicianAmount: totalTech,
+    totalCompanyAmount: totalComp,
+    totalConsumerAmount: totalConsumer,
+  }
+}
 
 const CRMContext = createContext<CRMContextProps | undefined>(undefined)
 
@@ -395,19 +516,22 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [activeTab, setActiveTab] = useState<string>("overview")
   const [currentRole, setCurrentRole] = useState<UserRole>("Admin")
 
-  // Core Module States
-  const [customers, setCustomers] = useState<Customer[]>([])
-  const [bookings, setBookings] = useState<Booking[]>([])
-  const [technicians, setTechnicians] = useState<Technician[]>([])
-  const [payouts, setPayouts] = useState<Payout[]>([])
-  const [spares, setSpares] = useState<Spare[]>([])
-  const [expenses, setExpenses] = useState<Expense[]>([])
-  const [outstandingDues, setOutstandingDues] = useState<OutstandingDue[]>([])
-  const [leads, setLeads] = useState<Lead[]>([])
-  const [contacts, setContacts] = useState<Contact[]>([])
-  const [reminders, setReminders] = useState<Reminder[]>([])
-  const [assets, setAssets] = useState<Asset[]>([])
-  const [employees, setEmployees] = useState<Employee[]>([])
+  // Core Module States - Instantly hydrated from local storage so initial render has 0 network latency
+  const [customers, setCustomers] = useState<Customer[]>(() => loadStorageState("customers", INITIAL_CUSTOMERS))
+  const [bookings, setBookings] = useState<Booking[]>(() => {
+    const loaded = loadStorageState("bookings", INITIAL_BOOKINGS)
+    return loaded.map(b => computeBookingFinance(b)).sort(sortBookingsByCompletedDate)
+  })
+  const [technicians, setTechnicians] = useState<Technician[]>(() => loadStorageState("technicians", INITIAL_TECHNICIANS))
+  const [payouts, setPayouts] = useState<Payout[]>(() => loadStorageState("payouts", INITIAL_PAYOUTS))
+  const [spares, setSpares] = useState<Spare[]>(() => loadStorageState("spares", INITIAL_SPARES))
+  const [expenses, setExpenses] = useState<Expense[]>(() => loadStorageState("expenses", INITIAL_EXPENSES))
+  const [outstandingDues, setOutstandingDues] = useState<OutstandingDue[]>(() => loadStorageState("outstanding", INITIAL_OUTSTANDING))
+  const [leads, setLeads] = useState<Lead[]>(() => loadStorageState("leads", INITIAL_LEADS))
+  const [contacts, setContacts] = useState<Contact[]>(() => loadStorageState("contacts", INITIAL_CONTACTS))
+  const [reminders, setReminders] = useState<Reminder[]>(() => loadStorageState("reminders", []))
+  const [assets, setAssets] = useState<Asset[]>(() => loadStorageState("assets", INITIAL_ASSETS))
+  const [employees, setEmployees] = useState<Employee[]>(() => loadStorageState("employees", INITIAL_EMPLOYEES))
 
   // Redirect to login if role is missing (unauthorized access check) and load active tab
   useEffect(() => {
@@ -427,102 +551,235 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.setItem("servicebuddy_active_tab", activeTab)
   }, [activeTab])
 
+
+
   // ==========================================
-  // 4. Financial Calculations Engine
+  // 5. Cloud Firestore / Local Database Auto-Mapping (Optimized)
   // ==========================================
 
-  const calculateBookingFinance = (spareCost: number, sparePrice: number, serviceCharge: number, discountAmount: number = 0) => {
-    const totalCommission = Math.max(0, sparePrice - spareCost)
-    const technicianCommission = Math.round(totalCommission * 0.7 * 100) / 100
-    const companyCommission = Math.round(totalCommission * 0.3 * 100) / 100
-    const technicianServiceCommission = Math.round(serviceCharge * 0.7 * 100) / 100
-    const companyServiceCommission = Math.round(serviceCharge * 0.3 * 100) / 100
-    const totalTechnicianAmount = Math.round((technicianCommission + technicianServiceCommission - discountAmount * 0.7) * 100) / 100
-    const totalCompanyAmount = Math.round((companyCommission + companyServiceCommission - discountAmount * 0.3) * 100) / 100
-    const totalConsumerAmount = Math.round((spareCost + technicianCommission + companyCommission + technicianServiceCommission + companyServiceCommission - discountAmount) * 100) / 100
+  const [isSyncing, setIsSyncing] = useState<boolean>(false)
 
-    return {
-      totalCommission,
-      technicianCommission,
-      companyCommission,
-      technicianServiceCommission,
-      companyServiceCommission,
-      totalTechnicianAmount,
-      totalCompanyAmount,
-      totalConsumerAmount
+  // ==========================================
+  // 5. Cloud Firestore / Local Database Auto-Mapping (Optimized)
+  // ==========================================
+
+  const syncAllHistory = async () => {
+    if (!isFirebaseEnabled || !db) return
+    setIsSyncing(true)
+    console.log("☁️ ServiceBuddy: Starting full database sync from Google Cloud Firestore...")
+    try {
+      const [
+        bookSnap,
+        custSnap,
+        contSnap,
+        paySnap,
+        expSnap,
+        techSnap,
+        spareSnap,
+        outSnap,
+        leadSnap,
+        assetSnap,
+        empSnap,
+        remSnap
+      ] = await Promise.all([
+        getDocs(collection(db, "bookings")),
+        getDocs(collection(db, "customers")),
+        getDocs(collection(db, "contacts")),
+        getDocs(collection(db, "payouts")),
+        getDocs(collection(db, "expenses")),
+        getDocs(collection(db, "technicians")),
+        getDocs(collection(db, "spares")),
+        getDocs(collection(db, "outstanding")),
+        getDocs(collection(db, "leads")),
+        getDocs(collection(db, "assets")),
+        getDocs(collection(db, "employees")),
+        getDocs(collection(db, "reminders"))
+      ])
+
+      const fullBookings: Booking[] = []
+      bookSnap.forEach(d => fullBookings.push(computeBookingFinance(d.data() as Booking)))
+      fullBookings.sort(sortBookingsByCompletedDate)
+      setBookings(fullBookings)
+      setIdb("bookings", fullBookings)
+      safeSaveStorage("bookings", fullBookings.slice(0, 100))
+
+      const fullCustomers: Customer[] = []
+      custSnap.forEach(d => fullCustomers.push(d.data() as Customer))
+      fullCustomers.sort((a,b) => compareIdsNumerically(a.id, b.id))
+      setCustomers(fullCustomers)
+      setIdb("customers", fullCustomers)
+      safeSaveStorage("customers", fullCustomers.slice(0, 100))
+
+      const fullContacts: Contact[] = []
+      contSnap.forEach(d => fullContacts.push(d.data() as Contact))
+      fullContacts.sort((a,b) => compareIdsNumerically(a.id, b.id))
+      setContacts(fullContacts)
+      setIdb("contacts", fullContacts)
+      safeSaveStorage("contacts", fullContacts.slice(0, 100))
+
+      const fullPayouts: Payout[] = []
+      paySnap.forEach(d => fullPayouts.push(d.data() as Payout))
+      fullPayouts.sort((a,b) => b.date.localeCompare(a.date))
+      setPayouts(fullPayouts)
+      setIdb("payouts", fullPayouts)
+      safeSaveStorage("payouts", fullPayouts.slice(0, 100))
+
+      const fullExpenses: Expense[] = []
+      expSnap.forEach(d => fullExpenses.push(d.data() as Expense))
+      fullExpenses.sort((a,b) => b.date.localeCompare(a.date))
+      setExpenses(fullExpenses)
+      setIdb("expenses", fullExpenses)
+      safeSaveStorage("expenses", fullExpenses.slice(0, 100))
+
+      const fullTechs: Technician[] = []
+      techSnap.forEach(d => fullTechs.push(d.data() as Technician))
+      fullTechs.sort((a,b) => compareIdsNumerically(a.id, b.id))
+      setTechnicians(fullTechs)
+      setIdb("technicians", fullTechs)
+      safeSaveStorage("technicians", fullTechs)
+
+      const fullSpares: Spare[] = []
+      spareSnap.forEach(d => fullSpares.push(d.data() as Spare))
+      setSpares(fullSpares)
+      setIdb("spares", fullSpares)
+      safeSaveStorage("spares", fullSpares)
+
+      const fullOutstanding: OutstandingDue[] = []
+      outSnap.forEach(d => fullOutstanding.push(d.data() as OutstandingDue))
+      setOutstandingDues(fullOutstanding)
+      setIdb("outstanding", fullOutstanding)
+      safeSaveStorage("outstanding", fullOutstanding)
+
+      const fullLeads: Lead[] = []
+      leadSnap.forEach(d => fullLeads.push(d.data() as Lead))
+      setLeads(fullLeads)
+      setIdb("leads", fullLeads)
+      safeSaveStorage("leads", fullLeads)
+
+      const fullAssets: Asset[] = []
+      assetSnap.forEach(d => fullAssets.push(d.data() as Asset))
+      setAssets(fullAssets)
+      setIdb("assets", fullAssets)
+      safeSaveStorage("assets", fullAssets)
+
+      const fullEmployees: Employee[] = []
+      empSnap.forEach(d => fullEmployees.push(d.data() as Employee))
+      setEmployees(fullEmployees)
+      setIdb("employees", fullEmployees)
+      safeSaveStorage("employees", fullEmployees)
+
+      const fullReminders: Reminder[] = []
+      remSnap.forEach(d => fullReminders.push(d.data() as Reminder))
+      setReminders(fullReminders)
+      setIdb("reminders", fullReminders)
+      safeSaveStorage("reminders", fullReminders)
+
+      localStorage.setItem("servicebuddy_last_full_sync", Date.now().toString())
+      toast.success(`Synchronized ${fullBookings.length} bookings & full CRM history!`)
+    } catch (err: any) {
+      console.error("Full history sync error:", err)
+      toast.error("Failed to sync historical records", { description: err.message })
+    } finally {
+      setIsSyncing(false)
     }
   }
 
-  const computeBookingFinance = (booking: Booking, forceRecalculate = false): Booking => {
-    const discount = booking.discountAmount || 0
-    const calculations = calculateBookingFinance(booking.spareCost || 0, booking.sparePrice || 0, booking.serviceCharge || 0, discount)
-    
-    const totalComm = booking.totalCommission !== undefined && booking.totalCommission !== null ? booking.totalCommission : calculations.totalCommission
-    const techComm = booking.technicianCommission !== undefined && booking.technicianCommission !== null ? booking.technicianCommission : calculations.technicianCommission
-    const compComm = booking.companyCommission !== undefined && booking.companyCommission !== null ? booking.companyCommission : calculations.companyCommission
-    const techServComm = booking.technicianServiceCommission !== undefined && booking.technicianServiceCommission !== null ? booking.technicianServiceCommission : calculations.technicianServiceCommission
-    const compServComm = booking.companyServiceCommission !== undefined && booking.companyServiceCommission !== null ? booking.companyServiceCommission : calculations.companyServiceCommission
+  // 1. Initial hydration from local IndexedDB cache + auto-sync check
+  useEffect(() => {
+    let isCancelled = false
+    const hydrateFromCache = async () => {
+      try {
+        const [
+          cachedBookings,
+          cachedCustomers,
+          cachedContacts,
+          cachedPayouts,
+          cachedExpenses,
+          cachedTechs,
+          cachedSpares,
+          cachedOut,
+          cachedLeads,
+          cachedAssets,
+          cachedEmps,
+          cachedRems,
+        ] = await Promise.all([
+          getIdb<Booking[]>("bookings"),
+          getIdb<Customer[]>("customers"),
+          getIdb<Contact[]>("contacts"),
+          getIdb<Payout[]>("payouts"),
+          getIdb<Expense[]>("expenses"),
+          getIdb<Technician[]>("technicians"),
+          getIdb<Spare[]>("spares"),
+          getIdb<OutstandingDue[]>("outstanding"),
+          getIdb<Lead[]>("leads"),
+          getIdb<Asset[]>("assets"),
+          getIdb<Employee[]>("employees"),
+          getIdb<Reminder[]>("reminders"),
+        ])
 
-    const totalTech = Math.round((techComm + techServComm - discount * 0.7) * 100) / 100
-    const totalComp = Math.round((compComm + compServComm - discount * 0.3) * 100) / 100
-    const totalConsumer = Math.round(((booking.spareCost || 0) + techComm + compComm + techServComm + compServComm - discount) * 100) / 100
+        if (isCancelled) return
 
-    return {
-      ...booking,
-      totalCommission: totalComm,
-      technicianCommission: techComm,
-      companyCommission: compComm,
-      technicianServiceCommission: techServComm,
-      companyServiceCommission: compServComm,
-      totalTechnicianAmount: totalTech,
-      totalCompanyAmount: totalComp,
-      totalConsumerAmount: totalConsumer,
+        if (cachedBookings && cachedBookings.length > 0) {
+          setBookings(cachedBookings.map(b => computeBookingFinance(b)).sort(sortBookingsByCompletedDate))
+        }
+        if (cachedCustomers && cachedCustomers.length > 0) {
+          setCustomers(cachedCustomers.sort((a,b) => compareIdsNumerically(a.id, b.id)))
+        }
+        if (cachedContacts && cachedContacts.length > 0) {
+          setContacts(cachedContacts.sort((a,b) => compareIdsNumerically(a.id, b.id)))
+        }
+        if (cachedPayouts && cachedPayouts.length > 0) {
+          setPayouts(cachedPayouts.sort((a,b) => b.date.localeCompare(a.date)))
+        }
+        if (cachedExpenses && cachedExpenses.length > 0) {
+          setExpenses(cachedExpenses.sort((a,b) => b.date.localeCompare(a.date)))
+        }
+        if (cachedTechs && cachedTechs.length > 0) {
+          setTechnicians(cachedTechs.sort((a,b) => compareIdsNumerically(a.id, b.id)))
+        }
+        if (cachedSpares && cachedSpares.length > 0) setSpares(cachedSpares)
+        if (cachedOut && cachedOut.length > 0) setOutstandingDues(cachedOut)
+        if (cachedLeads && cachedLeads.length > 0) setLeads(cachedLeads)
+        if (cachedAssets && cachedAssets.length > 0) setAssets(cachedAssets)
+        if (cachedEmps && cachedEmps.length > 0) setEmployees(cachedEmps)
+        if (cachedRems && cachedRems.length > 0) setReminders(cachedRems)
+
+        // Determine if we need to auto-trigger a full sync
+        if (isFirebaseEnabled && db) {
+          const lastSyncStr = localStorage.getItem("servicebuddy_last_full_sync")
+          const lastSync = lastSyncStr ? parseInt(lastSyncStr, 10) : 0
+          const ageMs = Date.now() - lastSync
+          const FOUR_HOURS = 4 * 60 * 60 * 1000
+
+          const bCount = cachedBookings?.length ?? 0
+          if (bCount < 1000 || isNaN(ageMs) || ageMs > FOUR_HOURS) {
+            console.log(`📥 Cache check: current bookings=${bCount}, age=${Math.round(ageMs/60000)}m. Running full sync...`)
+            syncAllHistory()
+          }
+        }
+      } catch (e) {
+        console.error("IndexedDB cache hydration error:", e)
+      }
     }
-  }
 
-  // ==========================================
-  // 5. Cloud Firestore / Local Database Auto-Mapping
-  // ==========================================
+    hydrateFromCache()
+    return () => { isCancelled = true }
+  }, [])
 
+  // 2. Real-time incremental synchronization listeners
   useEffect(() => {
     if (!isFirebaseEnabled || !db) {
-      // Offline fallback: load from local storage
-      const loadState = <T,>(key: string, initial: T[]): T[] => {
-        if (typeof window !== "undefined") {
-          const stored = localStorage.getItem(`servicebuddy_${key}`)
-          return stored ? JSON.parse(stored) : initial
-        }
-        return initial
-      }
-
-      setCustomers(loadState("customers", INITIAL_CUSTOMERS))
-      setTechnicians(loadState("technicians", INITIAL_TECHNICIANS))
-      setSpares(loadState("spares", INITIAL_SPARES))
-      setExpenses(loadState("expenses", INITIAL_EXPENSES))
-      setOutstandingDues(loadState("outstanding", INITIAL_OUTSTANDING))
-      setLeads(loadState("leads", INITIAL_LEADS))
-      setContacts(loadState("contacts", INITIAL_CONTACTS))
-      setAssets(loadState("assets", INITIAL_ASSETS))
-      setEmployees(loadState("employees", INITIAL_EMPLOYEES))
-      setPayouts(loadState("payouts", INITIAL_PAYOUTS))
-      setReminders(loadState("reminders", []))
-      
-      const loadedBookings = loadState("bookings", INITIAL_BOOKINGS)
-      setBookings(loadedBookings.map(b => computeBookingFinance(b)).sort(sortBookingsByCompletedDate))
-
       const storedRole = localStorage.getItem("servicebuddy_role")
       if (storedRole) setCurrentRole(storedRole as UserRole)
       return
     }
 
-    // Online mode: real-time Firestore listeners
-    // ------------------------------------------
-    console.log("☁️ ServiceBuddy: Synchronizing databases with Google Cloud Firestore...")
+    console.log("☁️ ServiceBuddy: Synchronizing real-time databases with Google Cloud Firestore...")
 
     let hasAlertedPermission = false
 
     const handleListenerError = (error: any, collectionName: string) => {
-      console.warn(`⚠️ Firestore onSnapshot "${collectionName}" listener failed:`, error)
+      console.warn(`⚠️ Firestore listener notice for "${collectionName}":`, error)
       
       const isPermissionOrQuota = 
         error.code === "permission-denied" || 
@@ -531,128 +788,188 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         error.message?.toLowerCase().includes("quota") ||
         error.message?.toLowerCase().includes("exhausted")
 
-      if (isPermissionOrQuota) {
-        if (!hasAlertedPermission) {
-          hasAlertedPermission = true
-          const isQuota = error.code === "resource-exhausted" || error.message?.toLowerCase().includes("quota") || error.message?.toLowerCase().includes("exhausted")
-          toast.error(isQuota ? "Firestore Quota Exceeded" : "Firestore Access Denied", {
-            description: isQuota 
-              ? "Daily read quota reached. Falling back safely to local cached database so your CRM keeps working."
-              : "Missing permissions. Falling back to local offline mode.",
-            duration: 8000
-          })
-        }
-        
-        // Fall back to LocalStorage or mock data for this collection
-        const loadCollectionState = <T,>(key: string, initial: T[]): T[] => {
-          if (typeof window !== "undefined") {
-            const stored = localStorage.getItem(`servicebuddy_${key}`)
-            return stored ? JSON.parse(stored) : initial
-          }
-          return initial
-        }
-
-        if (collectionName === "customers") setCustomers(loadCollectionState("customers", INITIAL_CUSTOMERS))
-        if (collectionName === "bookings") {
-          const loaded = loadCollectionState("bookings", INITIAL_BOOKINGS)
-          setBookings(loaded.map(b => computeBookingFinance(b)).sort(sortBookingsByCompletedDate))
-        }
-        if (collectionName === "technicians") setTechnicians(loadCollectionState("technicians", INITIAL_TECHNICIANS))
-        if (collectionName === "payouts") setPayouts(loadCollectionState("payouts", INITIAL_PAYOUTS))
-        if (collectionName === "spares") setSpares(loadCollectionState("spares", INITIAL_SPARES))
-        if (collectionName === "expenses") setExpenses(loadCollectionState("expenses", INITIAL_EXPENSES))
-        if (collectionName === "outstanding") setOutstandingDues(loadCollectionState("outstanding", INITIAL_OUTSTANDING))
-        if (collectionName === "leads") setLeads(loadCollectionState("leads", INITIAL_LEADS))
-        if (collectionName === "contacts") setContacts(loadCollectionState("contacts", INITIAL_CONTACTS))
-        if (collectionName === "assets") setAssets(loadCollectionState("assets", INITIAL_ASSETS))
-        if (collectionName === "employees") setEmployees(loadCollectionState("employees", INITIAL_EMPLOYEES))
-        if (collectionName === "reminders") setReminders(loadCollectionState("reminders", []))
+      if (isPermissionOrQuota && !hasAlertedPermission) {
+        hasAlertedPermission = true
+        const isQuota = error.code === "resource-exhausted" || error.message?.toLowerCase().includes("quota") || error.message?.toLowerCase().includes("exhausted")
+        toast.error(isQuota ? "Firestore Quota Limit" : "Firestore Access Denied", {
+          description: isQuota 
+            ? "Operating safely from local cached storage so your CRM continues working seamlessly."
+            : "Operating in local offline mode.",
+          duration: 8000
+        })
       }
     }
 
+    // High-volume collections use bounded live queries (recent 40-60 documents).
+    // Incoming changes are merged incrementally into the existing in-memory/local history,
+    // avoiding downloading 10,000 documents every time the page refreshes or mounts!
     const unsubscribes = [
-      onSnapshot(collection(db, "customers"), (snap) => {
-        const list: Customer[] = []
-        snap.forEach(d => list.push(d.data() as Customer))
-        list.sort((a,b) => compareIdsNumerically(a.id, b.id))
-        setCustomers(list)
-      }, (err) => handleListenerError(err, "customers")),
+      // 1. Bookings: Recent 60 bookings by date
+      onSnapshot(
+        query(collection(db, "bookings"), orderBy("date", "desc"), limit(60)),
+        (snap) => {
+          setBookings(prev => {
+            const updated = applyDocChanges(prev, snap, (d) => computeBookingFinance(d as Booking))
+            const sorted = updated.sort(sortBookingsByCompletedDate)
+            setIdb("bookings", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "bookings")
+      ),
 
-      onSnapshot(collection(db, "bookings"), (snap) => {
-        const list: Booking[] = []
-        snap.forEach(d => list.push(computeBookingFinance(d.data() as Booking)))
-        list.sort(sortBookingsByCompletedDate)
-        setBookings(list)
-      }, (err) => handleListenerError(err, "bookings")),
+      // 2. Customers: Recent 60 customers by creation date
+      onSnapshot(
+        query(collection(db, "customers"), orderBy("createdAt", "desc"), limit(60)),
+        (snap) => {
+          setCustomers(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => compareIdsNumerically(a.id, b.id))
+            setIdb("customers", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "customers")
+      ),
 
-      onSnapshot(collection(db, "technicians"), (snap) => {
-        const list: Technician[] = []
-        snap.forEach(d => list.push(d.data() as Technician))
-        list.sort((a,b) => compareIdsNumerically(a.id, b.id))
-        setTechnicians(list)
-      }, (err) => handleListenerError(err, "technicians")),
+      // 3. Payouts: Recent 40 payouts
+      onSnapshot(
+        query(collection(db, "payouts"), orderBy("date", "desc"), limit(40)),
+        (snap) => {
+          setPayouts(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => b.date.localeCompare(a.date))
+            setIdb("payouts", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "payouts")
+      ),
 
-      onSnapshot(collection(db, "payouts"), (snap) => {
-        const list: Payout[] = []
-        snap.forEach(d => list.push(d.data() as Payout))
-        list.sort((a,b) => b.date.localeCompare(a.date))
-        setPayouts(list)
-      }, (err) => handleListenerError(err, "payouts")),
+      // 4. Expenses: Recent 40 expenses
+      onSnapshot(
+        query(collection(db, "expenses"), orderBy("date", "desc"), limit(40)),
+        (snap) => {
+          setExpenses(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => b.date.localeCompare(a.date))
+            setIdb("expenses", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "expenses")
+      ),
 
-      onSnapshot(collection(db, "spares"), (snap) => {
-        const list: Spare[] = []
-        snap.forEach(d => list.push(d.data() as Spare))
-        list.sort((a,b) => compareIdsNumerically(a.id, b.id))
-        setSpares(list)
-      }, (err) => handleListenerError(err, "spares")),
+      // 5. Contacts: Recent 40 contacts
+      onSnapshot(
+        query(collection(db, "contacts"), limit(40)),
+        (snap) => {
+          setContacts(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => compareIdsNumerically(a.id, b.id))
+            setIdb("contacts", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "contacts")
+      ),
 
-      onSnapshot(collection(db, "expenses"), (snap) => {
-        const list: Expense[] = []
-        snap.forEach(d => list.push(d.data() as Expense))
-        list.sort((a,b) => b.date.localeCompare(a.date))
-        setExpenses(list)
-      }, (err) => handleListenerError(err, "expenses")),
+      // 6. Technicians (small dataset, ~27 documents)
+      onSnapshot(
+        collection(db, "technicians"),
+        (snap) => {
+          setTechnicians(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => compareIdsNumerically(a.id, b.id))
+            setIdb("technicians", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "technicians")
+      ),
 
-      onSnapshot(collection(db, "outstanding"), (snap) => {
-        const list: OutstandingDue[] = []
-        snap.forEach(d => list.push(d.data() as OutstandingDue))
-        list.sort((a,b) => compareIdsNumerically(a.id, b.id))
-        setOutstandingDues(list)
-      }, (err) => handleListenerError(err, "outstanding")),
+      // 7. Spares
+      onSnapshot(
+        collection(db, "spares"),
+        (snap) => {
+          setSpares(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => compareIdsNumerically(a.id, b.id))
+            setIdb("spares", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "spares")
+      ),
 
-      onSnapshot(collection(db, "leads"), (snap) => {
-        const list: Lead[] = []
-        snap.forEach(d => list.push(d.data() as Lead))
-        list.sort((a,b) => b.createdAt.localeCompare(a.createdAt))
-        setLeads(list)
-      }, (err) => handleListenerError(err, "leads")),
+      // 8. Outstanding Dues
+      onSnapshot(
+        collection(db, "outstanding"),
+        (snap) => {
+          setOutstandingDues(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => compareIdsNumerically(a.id, b.id))
+            setIdb("outstanding", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "outstanding")
+      ),
 
-      onSnapshot(collection(db, "contacts"), (snap) => {
-        const list: Contact[] = []
-        snap.forEach(d => list.push(d.data() as Contact))
-        list.sort((a,b) => compareIdsNumerically(a.id, b.id))
-        setContacts(list)
-      }, (err) => handleListenerError(err, "contacts")),
+      // 9. Leads
+      onSnapshot(
+        collection(db, "leads"),
+        (snap) => {
+          setLeads(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => b.createdAt.localeCompare(a.createdAt))
+            setIdb("leads", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "leads")
+      ),
 
-      onSnapshot(collection(db, "assets"), (snap) => {
-        const list: Asset[] = []
-        snap.forEach(d => list.push(d.data() as Asset))
-        list.sort((a,b) => compareIdsNumerically(a.id, b.id))
-        setAssets(list)
-      }, (err) => handleListenerError(err, "assets")),
+      // 10. Assets
+      onSnapshot(
+        collection(db, "assets"),
+        (snap) => {
+          setAssets(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => compareIdsNumerically(a.id, b.id))
+            setIdb("assets", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "assets")
+      ),
 
-      onSnapshot(collection(db, "employees"), (snap) => {
-        const list: Employee[] = []
-        snap.forEach(d => list.push(d.data() as Employee))
-        list.sort((a,b) => compareIdsNumerically(a.id, b.id))
-        setEmployees(list)
-      }, (err) => handleListenerError(err, "employees")),
+      // 11. Employees
+      onSnapshot(
+        collection(db, "employees"),
+        (snap) => {
+          setEmployees(prev => {
+            const updated = applyDocChanges(prev, snap)
+            const sorted = updated.sort((a,b) => compareIdsNumerically(a.id, b.id))
+            setIdb("employees", sorted)
+            return sorted
+          })
+        },
+        (err) => handleListenerError(err, "employees")
+      ),
 
-      onSnapshot(collection(db, "reminders"), (snap) => {
-        const list: Reminder[] = []
-        snap.forEach(d => list.push(d.data() as Reminder))
-        setReminders(list)
-      }, (err) => handleListenerError(err, "reminders"))
+      // 12. Reminders
+      onSnapshot(
+        collection(db, "reminders"),
+        (snap) => {
+          setReminders(prev => {
+            const updated = applyDocChanges(prev, snap)
+            setIdb("reminders", updated)
+            return updated
+          })
+        },
+        (err) => handleListenerError(err, "reminders")
+      )
     ]
 
     // Listen to Firebase Auth state
@@ -681,42 +998,27 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [])
 
-  // Sync to LocalStorage for local caching and offline recovery
+  // Sync small collections to LocalStorage for instant fast boots
   useEffect(() => {
-    if (customers.length) localStorage.setItem("servicebuddy_customers", JSON.stringify(customers))
-  }, [customers])
-  useEffect(() => {
-    if (bookings.length) localStorage.setItem("servicebuddy_bookings", JSON.stringify(bookings))
-  }, [bookings])
-  useEffect(() => {
-    if (technicians.length) localStorage.setItem("servicebuddy_technicians", JSON.stringify(technicians))
+    if (technicians.length) safeSaveStorage("technicians", technicians)
   }, [technicians])
   useEffect(() => {
-    if (payouts.length) localStorage.setItem("servicebuddy_payouts", JSON.stringify(payouts))
-  }, [payouts])
-  useEffect(() => {
-    if (spares.length) localStorage.setItem("servicebuddy_spares", JSON.stringify(spares))
+    if (spares.length) safeSaveStorage("spares", spares)
   }, [spares])
   useEffect(() => {
-    if (expenses.length) localStorage.setItem("servicebuddy_expenses", JSON.stringify(expenses))
-  }, [expenses])
-  useEffect(() => {
-    if (outstandingDues.length) localStorage.setItem("servicebuddy_outstanding", JSON.stringify(outstandingDues))
+    if (outstandingDues.length) safeSaveStorage("outstanding", outstandingDues)
   }, [outstandingDues])
   useEffect(() => {
-    if (leads.length) localStorage.setItem("servicebuddy_leads", JSON.stringify(leads))
+    if (leads.length) safeSaveStorage("leads", leads)
   }, [leads])
   useEffect(() => {
-    if (contacts.length) localStorage.setItem("servicebuddy_contacts", JSON.stringify(contacts))
-  }, [contacts])
-  useEffect(() => {
-    if (assets.length) localStorage.setItem("servicebuddy_assets", JSON.stringify(assets))
+    if (assets.length) safeSaveStorage("assets", assets)
   }, [assets])
   useEffect(() => {
-    if (employees.length) localStorage.setItem("servicebuddy_employees", JSON.stringify(employees))
+    if (employees.length) safeSaveStorage("employees", employees)
   }, [employees])
   useEffect(() => {
-    if (reminders.length) localStorage.setItem("servicebuddy_reminders", JSON.stringify(reminders))
+    if (reminders.length) safeSaveStorage("reminders", reminders)
   }, [reminders])
   useEffect(() => {
     localStorage.setItem("servicebuddy_role", currentRole)
@@ -747,9 +1049,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       setDoc(doc(db, "customers", newCust.id), newCust)
-    } else {
-      setCustomers(prev => [...prev, newCust])
     }
+    setCustomers(prev => {
+      const updated = [...prev, newCust].sort((a,b) => compareIdsNumerically(a.id, b.id))
+      setIdb("customers", updated)
+      return updated
+    })
     
     // Auto-create Contact as well
     addContact({
@@ -793,25 +1098,34 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (isFirebaseEnabled && db) {
         updateDoc(doc(db, "contacts", matchingContact.id), contUpdates)
-      } else {
-        setContacts(prev => prev.map(c => c.id === matchingContact.id ? { ...c, ...contUpdates } : c))
       }
+      setContacts(prev => {
+        const updated = prev.map(c => c.id === matchingContact.id ? { ...c, ...contUpdates } : c)
+        setIdb("contacts", updated)
+        return updated
+      })
     }
 
     if (isFirebaseEnabled && db) {
       updateDoc(doc(db, "customers", id), updates)
-    } else {
-      setCustomers(prev => prev.map(c => c.id === id ? { ...c, ...updates } : c))
     }
+    setCustomers(prev => {
+      const updated = prev.map(c => c.id === id ? { ...c, ...updates } : c)
+      setIdb("customers", updated)
+      return updated
+    })
     toast.success("Customer profile updated.")
   }
 
   const deleteCustomer = (id: string) => {
     if (isFirebaseEnabled && db) {
       deleteDoc(doc(db, "customers", id))
-    } else {
-      setCustomers(prev => prev.filter(c => c.id !== id))
     }
+    setCustomers(prev => {
+      const updated = prev.filter(c => c.id !== id)
+      setIdb("customers", updated)
+      return updated
+    })
     toast.info("Customer removed.")
   }
 
@@ -845,9 +1159,13 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       setDoc(doc(db, "bookings", finalBooking.id), finalBooking)
-    } else {
-      setBookings(prev => [...prev, finalBooking])
     }
+    setBookings(prev => {
+      const filtered = prev.filter(b => b.id !== finalBooking.id)
+      const updated = [finalBooking, ...filtered].sort(sortBookingsByCompletedDate)
+      setIdb("bookings", updated)
+      return updated
+    })
 
     // Decrement inventory stock if a valid matching spare is chosen
     if (book.spareName && book.spareName !== "None") {
@@ -970,9 +1288,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       setDoc(doc(db, "bookings", id), calculated)
-    } else {
-      setBookings(prev => prev.map(item => item.id === id ? calculated : item))
     }
+    setBookings(prev => {
+      const updated = prev.map(item => item.id === id ? calculated : item)
+      setIdb("bookings", updated)
+      return updated
+    })
 
     // Sync review status and notes to customer profile silently if updated on the booking
     if (updates.reviewStatus !== undefined || updates.review !== undefined || updates.notes !== undefined) {
@@ -983,9 +1304,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (isFirebaseEnabled && db) {
         updateDoc(doc(db, "customers", b.customerId), custUpdates)
-      } else {
-        setCustomers(prev => prev.map(c => c.id === b.customerId ? { ...c, ...custUpdates } : c))
       }
+      setCustomers(prev => {
+        const updated = prev.map(c => c.id === b.customerId ? { ...c, ...custUpdates } : c)
+        setIdb("customers", updated)
+        return updated
+      })
     }
 
     // Impact technician payout balances if status flipped to Completed or remains Completed
@@ -1004,9 +1328,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       deleteDoc(doc(db, "bookings", id))
-    } else {
-      setBookings(prev => prev.filter(b => b.id !== id))
     }
+    setBookings(prev => {
+      const updated = prev.filter(b => b.id !== id)
+      setIdb("bookings", updated)
+      return updated
+    })
     toast.info("Booking entry deleted.")
   }
 
@@ -1134,9 +1461,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       setDoc(doc(db, "payouts", newPayout.id), newPayout)
-    } else {
-      setPayouts(prev => [newPayout, ...prev])
     }
+    setPayouts(prev => {
+      const updated = [newPayout, ...prev].sort((a,b) => b.date.localeCompare(a.date))
+      setIdb("payouts", updated)
+      return updated
+    })
 
     // Update technician dues & advances
     updateTechnician(pay.technicianId, {
@@ -1225,9 +1555,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       setDoc(doc(db, "payouts", id), combined)
-    } else {
-      setPayouts(prev => prev.map(p => p.id === id ? combined : p))
     }
+    setPayouts(prev => {
+      const updated = prev.map(p => p.id === id ? combined : p)
+      setIdb("payouts", updated)
+      return updated
+    })
     toast.success("Payout details updated and technician balance reconciled.")
   }
 
@@ -1237,9 +1570,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       deleteDoc(doc(db, "payouts", id))
-    } else {
-      setPayouts(prev => prev.filter(p => p.id !== id))
     }
+    setPayouts(prev => {
+      const updated = prev.filter(p => p.id !== id)
+      setIdb("payouts", updated)
+      return updated
+    })
 
     // Reconcile technician dues by undoing the payout
     const tech = technicians.find(t => t.id === oldPay.technicianId)
@@ -1334,9 +1670,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       setDoc(doc(db, "expenses", newExpense.id), newExpense)
-    } else {
-      setExpenses(prev => [...prev, newExpense])
     }
+    setExpenses(prev => {
+      const updated = [newExpense, ...prev].sort((a,b) => b.date.localeCompare(a.date))
+      setIdb("expenses", updated)
+      return updated
+    })
     toast.success(`Logged expense of ₹${newExpense.amount} for ${newExpense.category}.`)
     return newExpense
   }
@@ -1364,17 +1703,23 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       updateDoc(doc(db, "expenses", id), updates)
-    } else {
-      setExpenses(prev => prev.map(e => e.id === id ? { ...e, ...updates } : e))
     }
+    setExpenses(prev => {
+      const updated = prev.map(e => e.id === id ? { ...e, ...updates } : e)
+      setIdb("expenses", updated)
+      return updated
+    })
   }
 
   const deleteExpense = (id: string) => {
     if (isFirebaseEnabled && db) {
       deleteDoc(doc(db, "expenses", id))
-    } else {
-      setExpenses(prev => prev.filter(e => e.id !== id))
     }
+    setExpenses(prev => {
+      const updated = prev.filter(e => e.id !== id)
+      setIdb("expenses", updated)
+      return updated
+    })
     toast.info("Expense voucher deleted.")
   }
 
@@ -1572,9 +1917,12 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (isFirebaseEnabled && db) {
       setDoc(doc(db, "contacts", newCont.id), newCont)
-    } else {
-      setContacts(prev => [...prev, newCont])
     }
+    setContacts(prev => {
+      const updated = [...prev, newCont].sort((a,b) => compareIdsNumerically(a.id, b.id))
+      setIdb("contacts", updated)
+      return updated
+    })
     return newCont
   }
 
@@ -1608,24 +1956,33 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Update the Customer record
       if (isFirebaseEnabled && db) {
         updateDoc(doc(db, "customers", matchingCustomer.id), custUpdates)
-      } else {
-        setCustomers(prev => prev.map(c => c.id === matchingCustomer.id ? { ...c, ...custUpdates } : c))
       }
+      setCustomers(prev => {
+        const updated = prev.map(c => c.id === matchingCustomer.id ? { ...c, ...custUpdates } : c)
+        setIdb("customers", updated)
+        return updated
+      })
     }
 
     if (isFirebaseEnabled && db) {
       updateDoc(doc(db, "contacts", id), updates)
-    } else {
-      setContacts(prev => prev.map(c => c.id === id ? { ...c, ...updates } : c))
     }
+    setContacts(prev => {
+      const updated = prev.map(c => c.id === id ? { ...c, ...updates } : c)
+      setIdb("contacts", updated)
+      return updated
+    })
   }
 
   const deleteContact = (id: string) => {
     if (isFirebaseEnabled && db) {
       deleteDoc(doc(db, "contacts", id))
-    } else {
-      setContacts(prev => prev.filter(c => c.id !== id))
     }
+    setContacts(prev => {
+      const updated = prev.filter(c => c.id !== id)
+      setIdb("contacts", updated)
+      return updated
+    })
   }
 
   // --- Reminders ---
@@ -1831,7 +2188,9 @@ export const CRMProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateEmployee,
         deleteEmployee,
 
-        calculateBookingFinance
+        calculateBookingFinance,
+        isSyncing,
+        syncAllHistory
       }}
     >
       {children}

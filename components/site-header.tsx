@@ -39,7 +39,7 @@ function MoonIcon(props: React.SVGProps<SVGSVGElement>) {
 }
 
 export function SiteHeader() {
-  const { activeTab, setActiveTab, currentRole, setCurrentRole, reminders } = useCRM()
+  const { activeTab, setActiveTab, currentRole, setCurrentRole, reminders, syncAllHistory, isSyncing } = useCRM()
   
   const [theme, setTheme] = React.useState<"light" | "dark">("dark")
 
@@ -99,9 +99,33 @@ export function SiteHeader() {
           </h1>
         </div>
  
-        {/* Right Side: Theme Switcher and Alerts */}
+        {/* Right Side: Sync, Theme Switcher and Alerts */}
         <div className="flex items-center gap-3">
-          
+
+          {/* Cloud Sync Button */}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => syncAllHistory?.()}
+            disabled={isSyncing}
+            className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted rounded-lg"
+            title="Sync complete CRM history from Google Cloud"
+          >
+            <svg
+              className={`size-3.5 ${isSyncing ? "animate-spin text-primary" : ""}`}
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67" />
+            </svg>
+            <span className="hidden sm:inline">{isSyncing ? "Syncing..." : "Sync Cloud"}</span>
+          </Button>
+
           <Separator orientation="vertical" className="h-4 hidden sm:block" />
 
           {/* Theme Switcher Button */}

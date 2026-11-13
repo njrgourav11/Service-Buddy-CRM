@@ -4,7 +4,8 @@ import {
   getFirestore, 
   initializeFirestore, 
   persistentLocalCache, 
-  persistentMultipleTabManager 
+  persistentMultipleTabManager,
+  persistentSingleTabManager
 } from "firebase/firestore"
 
 // ==========================================
@@ -22,10 +23,12 @@ const firebaseConfig = {
 
 // Check if credentials are set and aren't default placeholders
 const isConfigured = 
-  firebaseConfig.projectId && 
-  firebaseConfig.projectId !== "your-project-id" && 
-  firebaseConfig.apiKey && 
-  firebaseConfig.apiKey !== "your-api-key-here"
+  Boolean(
+    firebaseConfig.projectId && 
+    firebaseConfig.projectId !== "your-project-id" && 
+    firebaseConfig.apiKey && 
+    firebaseConfig.apiKey !== "your-api-key-here"
+  )
 
 let app: any = null
 let auth: any = null
@@ -36,26 +39,35 @@ if (isConfigured) {
   try {
     if (getApps().length === 0) {
       app = initializeApp(firebaseConfig)
-      if (typeof window !== "undefined") {
+    } else {
+      app = getApp()
+    }
+
+    if (typeof window !== "undefined") {
+      try {
+        db = initializeFirestore(app, {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager()
+          })
+        })
+      } catch {
         try {
           db = initializeFirestore(app, {
             localCache: persistentLocalCache({
-              tabManager: persistentMultipleTabManager()
+              tabManager: persistentSingleTabManager({})
             })
           })
         } catch {
           db = getFirestore(app)
         }
-      } else {
-        db = getFirestore(app)
       }
     } else {
-      app = getApp()
       db = getFirestore(app)
     }
+
     auth = getAuth(app)
     isFirebaseEnabled = true
-    console.log("🔥 ServiceBuddy: Firebase Auth & Cloud Firestore initialized successfully with persistent multi-tab cache!")
+    console.log("🔥 ServiceBuddy: Firebase Auth & Cloud Firestore initialized successfully with persistent cache!")
   } catch (error) {
     console.error("❌ ServiceBuddy: Firebase initialization error:", error)
   }
