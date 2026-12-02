@@ -49,7 +49,9 @@ import {
   Alert02Icon,
   MoreHorizontalCircle01Icon,
   Cancel01Icon,
-  Delete02Icon
+  Delete02Icon,
+  PrinterIcon,
+  FileDownloadIcon
 } from "@hugeicons/core-free-icons"
 import { toast } from "sonner"
 
@@ -533,6 +535,129 @@ export function BookingModule() {
     toast.success("Unified spreadsheet ledger exported to CSV!")
   }
 
+  // ==========================================
+  // Pending Works Report (Not Started + In Progress + open complaints)
+  // Ignores the on-screen filters so nothing pending is ever missed,
+  // and lists the most recent bookings first.
+  // ==========================================
+  const pendingWorkBookings = React.useMemo(() => {
+    return bookings
+      .filter(b => {
+        const hasActiveComplaint = !!b.complaint && b.complaintStatus !== "Resolved" && b.complaintStatus !== "Dismissed"
+        return (b.status !== "Completed" && b.status !== "Cancelled" && b.status !== "Inspected") || hasActiveComplaint
+      })
+      .sort((a, b) => {
+        const dateA = a.date || ""
+        const dateB = b.date || ""
+        if (dateA !== dateB) return dateB.localeCompare(dateA)
+        return compareIdsNumerically(b.id, a.id)
+      })
+  }, [bookings])
+
+  const getPendingReportRows = () => {
+    const today = new Date(new Date().toISOString().split("T")[0])
+    return pendingWorkBookings.map((b, idx) => {
+      const cust = customers.find(c => c.id === b.customerId)
+      const hasActiveComplaint = !!b.complaint && b.complaintStatus !== "Resolved" && b.complaintStatus !== "Dismissed"
+      const daysPending = b.date ? Math.max(0, Math.floor((today.getTime() - new Date(b.date).getTime()) / 86400000)) : ""
+      return {
+        "S.No": idx + 1,
+        "CIN NO": b.id,
+        "Booking Date": b.date || "",
+        "Days Pending": daysPending,
+        "Customer Name": cust?.name || "Unknown",
+        "Phone Number": cust?.mobile || "",
+        "Address": cust?.address || "",
+        "Appliance": b.appliance || "",
+        "Service Type": b.serviceType || "",
+        "Issue": b.issue || "",
+        "Technician": getTechNames(b.assignedTechnicianId),
+        "Status": b.status,
+        "Complaint": hasActiveComplaint ? `${b.complaint} (${b.complaintStatus || "Open"})` : "",
+        "Notes": getDisplayNotes(b.notes) || ""
+      }
+    })
+  }
+
+  const handleExportPendingExcel = async () => {
+    const rows = getPendingReportRows()
+    if (rows.length === 0) {
+      toast.info("There are no pending or not started bookings to export.")
+      return
+    }
+    try {
+      const XLSX = await import("xlsx")
+      const ws = XLSX.utils.json_to_sheet(rows)
+      ws["!cols"] = [
+        { wch: 6 }, { wch: 10 }, { wch: 12 }, { wch: 8 }, { wch: 22 }, { wch: 14 }, { wch: 34 },
+        { wch: 16 }, { wch: 12 }, { wch: 34 }, { wch: 20 }, { wch: 12 }, { wch: 28 }, { wch: 30 }
+      ]
+      const wb = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(wb, ws, "Pending Works")
+      XLSX.writeFile(wb, `ServiceBuddy_Pending_Works_${new Date().toISOString().split("T")[0]}.xlsx`)
+      toast.success(`Exported ${rows.length} pending bookings to Excel.`)
+    } catch (error) {
+      console.error(error)
+      toast.error("Failed to export pending works to Excel.")
+    }
+  }
+
+  const handlePrintPending = () => {
+    const rows = getPendingReportRows()
+    if (rows.length === 0) {
+      toast.info("There are no pending or not started bookings to print.")
+      return
+    }
+    const esc = (v: unknown) =>
+      String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+    const columns = ["S.No", "CIN NO", "Booking Date", "Days Pending", "Customer Name", "Phone Number", "Address", "Appliance", "Issue", "Technician", "Status", "Complaint"] as const
+    const notStarted = pendingWorkBookings.filter(b => b.status === "Not Started").length
+    const inProgress = pendingWorkBookings.filter(b => b.status === "In Progress").length
+    const printedOn = new Date().toLocaleString()
+
+    const html = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Pending Works - ${esc(printedOn)}</title>
+<style>
+  @page { size: A4 landscape; margin: 10mm; }
+  body { font-family: Arial, Helvetica, sans-serif; color: #111; margin: 0; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .meta { font-size: 11px; color: #444; margin-bottom: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 10px; }
+  th, td { border: 1px solid #999; padding: 4px 5px; text-align: left; vertical-align: top; }
+  th { background: #eee; }
+  tr { page-break-inside: avoid; }
+  thead { display: table-header-group; }
+</style></head><body>
+<h1>Pending Works &amp; Not Started Bookings</h1>
+<div class="meta">Printed on ${esc(printedOn)} &nbsp;|&nbsp; Total: ${rows.length} &nbsp;|&nbsp; Not Started: ${notStarted} &nbsp;|&nbsp; In Progress: ${inProgress} &nbsp;|&nbsp; Sorted by most recent booking</div>
+<table><thead><tr>${columns.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead>
+<tbody>${rows.map(r => `<tr>${columns.map(c => `<td>${esc(r[c])}</td>`).join("")}</tr>`).join("")}</tbody></table>
+</body></html>`
+
+    const iframe = document.createElement("iframe")
+    iframe.style.position = "fixed"
+    iframe.style.right = "0"
+    iframe.style.bottom = "0"
+    iframe.style.width = "0"
+    iframe.style.height = "0"
+    iframe.style.border = "0"
+    document.body.appendChild(iframe)
+    const doc = iframe.contentWindow?.document
+    if (!doc || !iframe.contentWindow) {
+      document.body.removeChild(iframe)
+      toast.error("Unable to open the print preview.")
+      return
+    }
+    doc.open()
+    doc.write(html)
+    doc.close()
+    iframe.contentWindow.focus()
+    iframe.contentWindow.print()
+    setTimeout(() => {
+      if (iframe.parentNode) document.body.removeChild(iframe)
+    }, 1000)
+  }
+
   // Filter Bookings
   const filteredBookings = React.useMemo(() => {
     return bookings.filter((b) => {
@@ -889,6 +1014,25 @@ export function BookingModule() {
                 <HugeiconsIcon icon={InvoiceIcon} strokeWidth={2} className="size-4" />
                 Export Ledger CSV
               </Button>
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="sm" className="h-9">
+                    <HugeiconsIcon icon={PrinterIcon} strokeWidth={2} className="size-4" />
+                    Pending Works ({pendingWorkBookings.length})
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-56">
+                  <DropdownMenuItem onClick={handlePrintPending} className="cursor-pointer">
+                    <HugeiconsIcon icon={PrinterIcon} strokeWidth={2} className="size-4" />
+                    Print Pending Works
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={handleExportPendingExcel} className="cursor-pointer">
+                    <HugeiconsIcon icon={FileDownloadIcon} strokeWidth={2} className="size-4" />
+                    Export to Excel (.xlsx)
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
 
               <Button onClick={() => setIsCreateOpen(true)} size="sm" className="h-9">
                 <HugeiconsIcon icon={PlusSignCircleIcon} strokeWidth={2} />
